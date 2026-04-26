@@ -1,0 +1,19 @@
+# ==============================================================================
+# Backend Service — ClusterIP (internal, accessed by frontend Nginx proxy)
+# ==============================================================================
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-service
+  namespace: fullstack
+  labels:
+    app: backend
+spec:
+  type: ClusterIP
+  selector:
+    app: backend
+  ports:
+    - protocol: TCP
+      port: 5000
+      targetPort: 5000

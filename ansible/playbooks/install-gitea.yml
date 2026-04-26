@@ -1,0 +1,72 @@
+---
+- name: Install Gitea as a tool on DevOps VM
+  hosts: devops
+  become: yes
+  tasks:
+    - name: Clean held packages
+      shell: apt-mark unhold docker.io containerd.io containerd 2>/dev/null || true
+      when: ansible_os_family == 'Debian'
+
+    - name: Remove conflicting containerd packages
+      apt:
+        name: 
+          - containerd
+          - containerd.io
+        state: absent
+        autoremove: yes
+        autoclean: yes
+      ignore_errors: yes
+      when: ansible_os_family == 'Debian'
+
+    - name: Clean apt cache
+      shell: apt-get clean && apt-get autoclean && apt-get autoremove -y
+      when: ansible_os_family == 'Debian'
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 0
+      when: ansible_os_family == 'Debian'
+
+    - name: Install Docker
+      apt:
+        name: docker.io
+        state: present
+      when: ansible_os_family == 'Debian'
+
+    - name: Reset Docker daemon after package changes
+      shell: |
+        systemctl daemon-reload
+        sleep 2
+      when: ansible_os_family == 'Debian'
+
+    - name: Ensure Docker service is running
+      service:
+        name: docker
+        state: started
+        enabled: yes
+      register: docker_start
+      until: docker_start is succeeded
+      retries: 3
+      delay: 5
+      when: ansible_os_family == 'Debian'
+
+    - name: Create Gitea data directory
+      file:
+        path: /srv/gitea
+        state: directory
+        owner: 1000
+        group: 1000
+        mode: '0755'
+
+    - name: Run Gitea container
+      docker_container:
+        name: gitea
+        image: gitea/gitea:1.21.4
+        state: started
+        restart_policy: always
+        published_ports:
+          - "3000:3000"
+          - "2222:22"
+        volumes:
+          - /srv/gitea:/data

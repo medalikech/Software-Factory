@@ -1,0 +1,202 @@
+// ==============================================================================
+// Jenkinsfile — Full-Stack Task Manager CI/CD Pipeline
+// Pipeline: Gitea → Build Docker Images → Push to Nexus → Deploy to K8s
+// ==============================================================================
+
+pipeline {
+    agent any
+
+    environment {
+        // Nexus Docker Registry
+        NEXUS_REGISTRY   = "192.168.56.20:8082"
+        BACKEND_IMAGE    = "fullstack-backend"
+        FRONTEND_IMAGE   = "fullstack-frontend"
+        IMAGE_TAG        = "${BUILD_NUMBER}"
+
+        // Full image names
+        BACKEND_FULL     = "${NEXUS_REGISTRY}/${BACKEND_IMAGE}:${IMAGE_TAG}"
+        BACKEND_LATEST   = "${NEXUS_REGISTRY}/${BACKEND_IMAGE}:latest"
+        FRONTEND_FULL    = "${NEXUS_REGISTRY}/${FRONTEND_IMAGE}:${IMAGE_TAG}"
+        FRONTEND_LATEST  = "${NEXUS_REGISTRY}/${FRONTEND_IMAGE}:latest"
+
+        // Kubernetes
+        KUBE_CONFIG      = "/var/jenkins_home/.kube/config"
+        K8S_NAMESPACE    = "fullstack"
+
+        // Credentials
+        NEXUS_CREDS      = credentials('nexus-docker-credentials')
+
+        // Docker-in-Docker
+        DOCKER_HOST      = "tcp://localhost:2375"
+    }
+
+    stages {
+
+        // ============================================================
+        // Stage 1: Checkout source code from Gitea
+        // ============================================================
+        stage('Checkout') {
+            steps {
+                echo '📥 Pulling source code from Gitea...'
+                checkout scm
+            }
+        }
+
+        // ============================================================
+        // Stage 2: Wait for Docker (DinD sidecar)
+        // ============================================================
+        stage('Docker Ready') {
+            steps {
+                echo '🐳 Waiting for Docker daemon...'
+                sh '''
+                    for i in $(seq 1 30); do
+                        if docker info > /dev/null 2>&1; then
+                            echo "Docker is ready!"
+                            docker --version
+                            break
+                        fi
+                        echo "Waiting for Docker... ($i/30)"
+                        sleep 2
+                    done
+                '''
+            }
+        }
+
+        // ============================================================
+        // Stage 3: Build Backend Docker Image
+        // ============================================================
+        stage('Build Backend') {
+            steps {
+                echo "🔨 Building backend image: ${BACKEND_FULL}"
+                dir('fullstack-app/backend') {
+                    sh """
+                        docker build -t ${BACKEND_FULL} .
+                        docker tag ${BACKEND_FULL} ${BACKEND_LATEST}
+                    """
+                }
+            }
+        }
+
+        // ============================================================
+        // Stage 4: Build Frontend Docker Image
+        // ============================================================
+        stage('Build Frontend') {
+            steps {
+                echo "🔨 Building frontend image: ${FRONTEND_FULL}"
+                dir('fullstack-app/frontend') {
+                    sh """
+                        docker build -t ${FRONTEND_FULL} .
+                        docker tag ${FRONTEND_FULL} ${FRONTEND_LATEST}
+                    """
+                }
+            }
+        }
+
+        // ============================================================
+        // Stage 5: Push images to Nexus Docker Registry
+        // ============================================================
+        stage('Push to Nexus') {
+            steps {
+                echo '📦 Pushing images to Nexus registry...'
+                sh """
+                    echo \${NEXUS_CREDS_PSW} | docker login ${NEXUS_REGISTRY} -u \${NEXUS_CREDS_USR} --password-stdin
+
+                    echo '--- Pushing Backend ---'
+                    docker push ${BACKEND_FULL}
+                    docker push ${BACKEND_LATEST}
+
+                    echo '--- Pushing Frontend ---'
+                    docker push ${FRONTEND_FULL}
+                    docker push ${FRONTEND_LATEST}
+
+                    docker logout ${NEXUS_REGISTRY}
+                """
+            }
+        }
+
+        // ============================================================
+        // Stage 6: Deploy to Kubernetes
+        // ============================================================
+        stage('Deploy to Kubernetes') {
+            steps {
+                echo '☸️ Deploying to Kubernetes cluster...'
+                sh """
+                    export KUBECONFIG=${KUBE_CONFIG}
+
+                    # Create namespace if not exists
+                    kubectl apply -f kubernetes/fullstack/namespace.yml
+
+                    # Deploy MongoDB (database)
+                    kubectl apply -f kubernetes/fullstack/mongodb-nfs-pv-pvc.yml
+                    kubectl apply -f kubernetes/fullstack/mongodb-deployment.yml
+                    kubectl apply -f kubernetes/fullstack/mongodb-service.yml
+
+                    # Create Nexus registry secret in fullstack namespace (if not exists)
+                    kubectl create secret docker-registry nexus-registry-secret \\
+                        --docker-server=${NEXUS_REGISTRY} \\
+                        --docker-username=\${NEXUS_CREDS_USR} \\
+                        --docker-password=\${NEXUS_CREDS_PSW} \\
+                        --docker-email=admin@example.com \\
+                        -n ${K8S_NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -
+
+                    # Deploy Backend
+                    kubectl apply -f kubernetes/fullstack/backend-deployment.yml
+                    kubectl apply -f kubernetes/fullstack/backend-service.yml
+
+                    # Deploy Frontend
+                    kubectl apply -f kubernetes/fullstack/frontend-deployment.yml
+                    kubectl apply -f kubernetes/fullstack/frontend-service.yml
+
+                    # Update images to the new build tag
+                    kubectl set image deployment/backend backend=${BACKEND_FULL} -n ${K8S_NAMESPACE} || true
+                    kubectl set image deployment/frontend frontend=${FRONTEND_FULL} -n ${K8S_NAMESPACE} || true
+
+                    # Wait for rollouts
+                    echo '⏳ Waiting for MongoDB...'
+                    kubectl rollout status deployment/mongodb -n ${K8S_NAMESPACE} --timeout=120s
+
+                    echo '⏳ Waiting for Backend...'
+                    kubectl rollout status deployment/backend -n ${K8S_NAMESPACE} --timeout=120s
+
+                    echo '⏳ Waiting for Frontend...'
+                    kubectl rollout status deployment/frontend -n ${K8S_NAMESPACE} --timeout=120s
+
+                    echo ''
+                    echo '✅ Deployment complete! Listing resources:'
+                    kubectl get all -n ${K8S_NAMESPACE}
+                """
+            }
+        }
+    }
+
+    // ============================================================
+    // Post-pipeline actions
+    // ============================================================
+    post {
+        success {
+            echo '''
+            ✅ ================================================
+            ✅ Full-Stack Pipeline completed successfully!
+            ✅ Frontend:  http://<node-ip>:30090
+            ✅ Backend:   proxied via frontend /api
+            ✅ Database:  MongoDB (internal)
+            ✅ ================================================
+            '''
+        }
+        failure {
+            echo '''
+            ❌ ================================================
+            ❌ Pipeline FAILED! Check the logs above.
+            ❌ ================================================
+            '''
+        }
+        always {
+            sh """
+                docker rmi ${BACKEND_FULL} || true
+                docker rmi ${BACKEND_LATEST} || true
+                docker rmi ${FRONTEND_FULL} || true
+                docker rmi ${FRONTEND_LATEST} || true
+            """
+        }
+    }
+}

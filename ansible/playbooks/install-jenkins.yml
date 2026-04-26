@@ -1,0 +1,106 @@
+---
+# ==============================================================================
+# Playbook: install-jenkins.yml
+# Purpose: Install Docker & kubectl on the DevOps machine
+# Run: ansible-playbook playbooks/install-jenkins.yml
+# ==============================================================================
+# NOTE: Jenkins is NO LONGER installed here. Jenkins now runs as a Kubernetes
+# pod on the worker nodes. This playbook only installs Docker (for Nexus and
+# manual image builds) and kubectl (for cluster management).
+# ==============================================================================
+
+- name: Install Docker and kubectl on DevOps machine
+  hosts: devops
+  become: yes
+  tasks:
+
+    # ------------------------------------------------------------------
+    # 1. Install Java 17 (may still be useful for tools)
+    # ------------------------------------------------------------------
+    - name: Install Java 17 JDK # note for me : upgrade for JDK 21 for long term support
+      apt: 
+        name: openjdk-17-jdk
+        state: present
+        update_cache: yes
+
+    # ------------------------------------------------------------------
+    # 2. Install Docker on DevOps (for building images & running Nexus)
+    # ------------------------------------------------------------------
+    - name: Add Docker GPG key
+      apt_key:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        state: present
+
+    - name: Add Docker repository
+      apt_repository:
+        repo: "deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+        filename: docker
+
+    - name: Install Docker
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+        state: present
+        update_cache: yes
+
+    - name: Start Docker service
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    # ------------------------------------------------------------------
+    # 3. Add vagrant user to docker group
+    # ------------------------------------------------------------------
+    - name: Add vagrant user to docker group
+      user:
+        name: vagrant
+        groups: docker
+        append: yes
+
+    # ------------------------------------------------------------------
+    # 4. Install kubectl on DevOps machine
+    # ------------------------------------------------------------------
+    - name: Download kubectl binary
+      get_url:
+        url: "https://dl.k8s.io/release/v1.29.0/bin/linux/amd64/kubectl"
+        dest: /usr/local/bin/kubectl
+        mode: '0755'
+
+    # ------------------------------------------------------------------
+    # 5. Configure Docker to use Nexus as insecure registry
+    # ------------------------------------------------------------------
+    - name: Create Docker daemon.json for insecure registry
+      copy:
+        dest: /etc/docker/daemon.json
+        content: |
+          {
+            "insecure-registries": ["192.168.56.20:8082"]
+          }
+      notify: restart docker
+
+    # ------------------------------------------------------------------
+    # 6. Display completion message
+    # ------------------------------------------------------------------
+    - name: Display setup information
+      debug:
+        msg: |
+          ============================================
+          DevOps machine setup complete!
+          - Docker installed and configured
+          - kubectl installed
+          - Insecure registry: 192.168.56.20:8082
+          ============================================
+          NOTE: Jenkins is NOT installed here.
+          Jenkins runs as a Kubernetes pod.
+          Access Jenkins at: http://<worker-ip>:32000
+          ============================================
+
+  handlers:
+    - name: restart docker
+      systemd:
+        name: docker
+        state: restarted

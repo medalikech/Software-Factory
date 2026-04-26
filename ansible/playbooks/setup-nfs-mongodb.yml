@@ -1,0 +1,49 @@
+---
+# ==============================================================================
+# Ansible Playbook — Setup NFS directory for MongoDB data
+# Creates /srv/nfs/mongodb on k8s-master and adds to NFS exports
+# ==============================================================================
+
+- name: Setup NFS directory for MongoDB
+  hosts: masters
+  become: yes
+  tasks:
+
+    - name: Create MongoDB NFS directory
+      file:
+        path: /srv/nfs/mongodb
+        state: directory
+        owner: nobody
+        group: nogroup
+        mode: '0777'
+
+    - name: Check if MongoDB export already exists
+      shell: grep -c '/srv/nfs/mongodb' /etc/exports || true
+      register: export_check
+      changed_when: false
+
+    - name: Add MongoDB NFS export
+      lineinfile:
+        path: /etc/exports
+        line: "/srv/nfs/mongodb  192.168.56.0/24(rw,sync,no_subtree_check,no_root_squash)"
+        state: present
+      when: export_check.stdout | int == 0
+
+    - name: Re-export NFS shares
+      command: exportfs -ra
+
+    - name: Restart NFS server
+      service:
+        name: nfs-kernel-server
+        state: restarted
+
+    - name: Verify NFS exports
+      command: showmount -e localhost
+      register: nfs_exports
+      changed_when: false
+
+    - name: Display NFS exports
+      debug:
+        msg: |
+          NFS exports configured on k8s-master:
+          {{ nfs_exports.stdout }}
